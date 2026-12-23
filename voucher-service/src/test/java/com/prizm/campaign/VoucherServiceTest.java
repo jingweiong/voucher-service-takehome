@@ -31,4 +31,20 @@ class VoucherServiceTest {
         RedeemResponse res = voucherService.redeem("NOPE-9999", "user-3");
         assertEquals("FAILED", res.getResult());
     }
+
+    @Test
+    void redeemBeyondPerUserLimitFails() {
+        RedeemResponse res = voucherService.redeem("RAYA-0002", "user-99");
+        assertEquals("FAILED", res.getResult());
+        assertEquals("User has reached the redemption limit for this campaign", res.getMessage());
+    }
+
+    @Test
+    void redeemUpToPerUserLimitSucceedsThenFails() {
+        RedeemResponse first = voucherService.redeem("MRDK-0001", "user-5");
+        assertEquals("OK", first.getResult());
+
+        RedeemResponse second = voucherService.redeem("MRDK-0002", "user-5");
+        assertEquals("OK", second.getResult());
+    }
 }
