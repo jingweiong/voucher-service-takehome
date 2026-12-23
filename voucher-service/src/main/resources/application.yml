@@ -1,4 +1,8 @@
 spring:
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
   datasource:
     url: jdbc:h2:mem:campaigndb;DB_CLOSE_DELAY=-1
     username: sa
