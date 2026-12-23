@@ -151,3 +151,49 @@ Implement one phase at a time. After each phase: show the exact diff for that ph
    - `POST /vouchers/RAYA-0001/redeem?userId=user-99` → expect `FAILED`, limit message (user-99 already at 2/2 on campaign 1).
    - `POST /vouchers/MRDK-0001/redeem?userId=user-5` → `OK`; `POST /vouchers/MRDK-0002/redeem?userId=user-5` → `OK` (now 2/2 on campaign 2).
    - `GET /campaigns/2/stats` → confirm `remainingStock` dropped accordingly, nothing else broke.
+
+---
+
+## Known gaps & bugs
+
+Found while implementing this feature. None of the pre-existing ones were introduced by this change; they're listed here to carry into `NOTES.md` ("noticed but deliberately did not change") and the screen recording.
+
+### Critical — correctness / data-integrity
+
+1. **Multi-instance deployment would use separate, unshared databases.** `application.yml:7` — `jdbc:h2:mem:campaigndb` is an in-memory DB, one per JVM. Behind a load balancer with 3 instances, each instance has its own copy of campaigns/vouchers/redemptions. The same voucher code could be redeemed successfully on all 3 instances independently — stock, redemption history, and the per-user limit would all diverge per instance. This is the headline answer to "what would break with 3 instances behind a load balancer" — bigger than any in-process race, since there's no shared state at all.
+
+2. **Double-redemption race on the same voucher (pre-existing).** `VoucherService.java:36-67` — no `@Transactional`, no optimistic locking (`@Version`), no `SELECT ... FOR UPDATE`. Two concurrent requests for the *same* voucher code can both read `status == ACTIVE` before either writes, both pass every check, both save `REDEEMED`, both decrement stock, both insert a `Redemption` row. One voucher redeemed twice, stock double-decremented (can go negative). Worse than the per-user-limit race this feature adds, and predates it.
+
+3. **Orphaned-voucher crash path.** `VoucherService.java:49` and `CampaignStatsService.java:30` — `campaignRepository.findById(...).get()` throws unchecked `NoSuchElementException` if a voucher references a campaign ID with no matching row. Nothing in `schema.sql` enforces that FK, so it's reachable with bad data. Unlike every other failure path, this bypasses the `RedeemResponse.fail(...)` contract and surfaces as a raw 500.
+
+### High — schema gaps
+
+4. **No foreign key constraints.** `schema.sql` — `voucher.campaign_id`, `redemption.voucher_id`, `redemption.campaign_id` are plain `BIGINT`, nothing enforces referential integrity at the DB level. Feeds directly into #3.
+
+5. **No uniqueness constraint on `voucher.code`.** `schema.sql:14-21` — `VoucherRepository.findByCode` (a single-result derived query) would throw `IncorrectResultSizeDataAccessException` if duplicate codes ever existed, since nothing prevents inserting two rows with the same code.
+
+### Medium — security / operational
+
+6. **Hardcoded secret and internal URL in source.** `AuditClient.java:16-17` — `API_KEY` and `AUDIT_URL` are compiled into the jar, not externalized to config/secrets manager.
+
+7. **`RestTemplate` has no timeout configured.** `AuditClient.java:19` — `new RestTemplate()` with defaults means a slow/hung audit endpoint can block the request thread indefinitely. The try/catch around the call only guards against a thrown exception, not a hang.
+
+8. **No auth/authorization on `userId`.** `VoucherController.java:16-19` — `userId` is a caller-supplied query param with zero validation (not even non-blank), and no normalization (case-sensitive match), so the per-user limit is trivially bypassable by varying the string.
+
+9. **Audit failures are logged with no context.** `VoucherService.java:76-80` — `log.error("audit call failed")` drops the voucher code, user, and the exception itself (`e` is caught but never logged).
+
+### Lower — performance / code quality
+
+10. **N+1 query pattern.** `CampaignStatsService.java:37-40` — one `findByVoucherId` query per voucher in the campaign, inside a loop.
+
+11. **Status as magic strings, not an enum.** `"ACTIVE"`/`"REDEEMED"`/`"VOID"` repeated across `VoucherService`, `CampaignStatsService`, and `Voucher.java`'s own comment. Typo-prone.
+
+12. **Inconsistent DI style.** Field `@Autowired` in `VoucherService`/`VoucherController`, constructor injection in `CampaignStatsService`/`CampaignController`. Not a bug — this plan followed each file's existing local style rather than unifying it.
+
+### Specific to this feature
+
+13. **No `@Transactional` on `redeem()` (by decision)** — the new per-user check shares bug #2's class of race: two concurrent requests from the same user at `count == limit - 1` can both pass and both succeed, pushing the user one over. Left unfixed to match the existing code exactly (see Phase 3).
+
+14. **Voided redemptions still count toward the limit (by decision)** — a user can't "get back" a slot by having a voucher voided. Simple and consistent with treating `Redemption` as an immutable ledger, but worth confirming it matches the intended business rule.
+
+15. **The limit isn't exposed anywhere in the API** — `CampaignStats` doesn't include `maxRedemptionsPerUser`, so a caller can't discover the limit short of reading source or hitting it. Not required by the brief; a natural "what I'd do next."
